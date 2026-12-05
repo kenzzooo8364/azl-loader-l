@@ -33,6 +33,8 @@ local CFG = {
     TOGGLE_GK    = Enum.KeyCode.K,   -- auto goalkeeper on/off
     TOGGLE_AIM   = Enum.KeyCode.L,   -- character lock on/off
 
+    UI_PARENT    = "playergui",      -- "playergui" or "gethui"
+
     -- goalkeeper
     MIN_SPEED    = 35,
     MAX_SPEED    = 600,
@@ -244,14 +246,28 @@ cleanup[#cleanup + 1] = function() setAutoRotate(true) end
 local gui = Instance.new("ScreenGui")
 gui.Name = "zGK"
 gui.ResetOnSpawn = false
+gui.DisplayOrder = 999
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 if protectgui then safe(protectgui, gui) end
-safe(function() gui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
-if not gui.Parent then gui.Parent = lp:WaitForChild("PlayerGui") end
+
+if CFG.UI_PARENT == "gethui" and gethui then
+    safe(function() gui.Parent = gethui() end)
+end
+if not gui.Parent then
+    gui.Parent = lp:WaitForChild("PlayerGui")
+end
 cleanup[#cleanup + 1] = function() gui:Destroy() end
 
 local ON, OFF = Color3.fromRGB(40, 150, 70), Color3.fromRGB(150, 40, 40)
+local DRAG_THRESHOLD = 8 -- px: moving more than this = drag, less = tap
 
-local function makeButton(text, yOffset)
+local function isPointer(i)
+    return i.UserInputType == Enum.UserInputType.MouseButton1
+        or i.UserInputType == Enum.UserInputType.Touch
+end
+
+local function makeButton(text, yOffset, onTap)
     local btn = Instance.new("TextButton")
     btn.Size = UDim2.new(0, 130, 0, 38)
     btn.Position = UDim2.new(0, 12, 0.40, yOffset)
@@ -260,32 +276,75 @@ local function makeButton(text, yOffset)
     btn.Font = Enum.Font.GothamBold
     btn.TextSize = 14
     btn.Text = text .. ": OFF"
+    btn.AutoButtonColor = false
     btn.Active = true
-    btn.Draggable = true
+    btn.ZIndex = 10
     btn.Parent = gui
+
+    local dragging, moved = false, false
+    local startPointer, startPos
+
+    btn.InputBegan:Connect(function(i)
+        if isPointer(i) then
+            dragging, moved = true, false
+            startPointer = Vector2.new(i.Position.X, i.Position.Y)
+            startPos = btn.Position
+        end
+    end)
+
+    local c1 = UIS.InputChanged:Connect(function(i)
+        if not dragging then return end
+        if i.UserInputType == Enum.UserInputType.MouseMovement
+            or i.UserInputType == Enum.UserInputType.Touch then
+            local delta = Vector2.new(i.Position.X, i.Position.Y) - startPointer
+            if delta.Magnitude > DRAG_THRESHOLD then moved = true end
+            if moved then
+                btn.Position = UDim2.new(
+                    startPos.X.Scale, startPos.X.Offset + delta.X,
+                    startPos.Y.Scale, startPos.Y.Offset + delta.Y
+                )
+            end
+        end
+    end)
+
+    local c2 = UIS.InputEnded:Connect(function(i)
+        if dragging and isPointer(i) then
+            dragging = false
+            if not moved then safe(onTap) end
+        end
+    end)
+
+    cleanup[#cleanup + 1] = function() c1:Disconnect() c2:Disconnect() end
     return btn
 end
 
-local gkBtn = makeButton("Auto GK", 0)
-local aimBtn = makeButton("Lock Ball", 46)
+local gkBtn, aimBtn
 
 local function setGK(on)
     gkOn = on
     if not (gkOn or aimOn) then reset() end
-    gkBtn.Text = "Auto GK: " .. (on and "ON" or "OFF")
-    gkBtn.BackgroundColor3 = on and ON or OFF
+    if gkBtn then
+        gkBtn.Text = "Auto GK: " .. (on and "ON" or "OFF")
+        gkBtn.BackgroundColor3 = on and ON or OFF
+    end
+    print("[zpost-GK] GK " .. (on and "ON" or "OFF"))
 end
+
 local function setAim(on)
     aimOn = on
     if not on then setAutoRotate(true) end
     if not (gkOn or aimOn) then reset() end
-    aimBtn.Text = "Lock Ball: " .. (on and "ON" or "OFF")
-    aimBtn.BackgroundColor3 = on and ON or OFF
+    if aimBtn then
+        aimBtn.Text = "Lock Ball: " .. (on and "ON" or "OFF")
+        aimBtn.BackgroundColor3 = on and ON or OFF
+    end
+    print("[zpost-GK] LOCK " .. (on and "ON" or "OFF"))
 end
 
-gkBtn.Activated:Connect(function() setGK(not gkOn) end)
-aimBtn.Activated:Connect(function() setAim(not aimOn) end)
+gkBtn = makeButton("Auto GK", 0, function() setGK(not gkOn) end)
+aimBtn = makeButton("Lock Ball", 46, function() setAim(not aimOn) end)
 
+-- keyboard toggles (PC)
 local ic = UIS.InputBegan:Connect(function(i, gp)
     if gp then return end
     if i.KeyCode == CFG.TOGGLE_GK then setGK(not gkOn)

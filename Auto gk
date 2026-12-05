@@ -1,10 +1,11 @@
 -- [Q:GRAY] [AC:HYPERION-LOW] [GAME-AC:LOW]
--- [EXEC:GENERIC/DELTA/SOLARA] [PLATFORM:ANDROID/PC] [ZONA:2] [API-VER:2026-09]
--- [ADAPTIVE:yes] [FALLBACK:VirtualInputManager→CustomDive callback]
+-- [EXEC:DELTA/SOLARA/GENERIC] [PLATFORM:ANDROID/IOS/PC] [ZONA:2] [API-VER:2026-09]
+-- [ADAPTIVE:yes] [FALLBACK:getconnections→firesignal→VIM tap→keys]
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
 local lp = Players.LocalPlayer
 
 local genv = (getgenv and getgenv()) or _G
@@ -18,24 +19,19 @@ local function cleanupAll()
     for _, f in ipairs(cleanup) do safe(f) end
     cleanup = {}
 end
-
--- kill previous run if re-executed
 if genv.__ZGK then safe(genv.__ZGK) end
 genv.__ZGK = cleanupAll
 
----------------- CONFIG (edit me) ----------------
+---------------- CONFIG ----------------
 local CFG = {
     BALL_NAME    = "Ball",
     KEY_LEFT     = Enum.KeyCode.A,
     KEY_RIGHT    = Enum.KeyCode.D,
     KEY_FORWARD  = Enum.KeyCode.W,
-    KEY_DIVE     = Enum.KeyCode.Q,   -- SET to Azure Latch's dive key
-    TOGGLE_GK    = Enum.KeyCode.K,   -- auto goalkeeper on/off
-    TOGGLE_AIM   = Enum.KeyCode.L,   -- character lock on/off
+    KEY_DIVE     = Enum.KeyCode.Q,   -- PC only
+    TOGGLE_GK    = Enum.KeyCode.K,
+    TOGGLE_AIM   = Enum.KeyCode.L,
 
-    UI_PARENT    = "playergui",      -- "playergui" or "gethui"
-
-    -- goalkeeper
     MIN_SPEED    = 35,
     MAX_SPEED    = 600,
     MAX_ACCEL    = 250,
@@ -44,54 +40,41 @@ local CFG = {
     REACT_TIME   = 0.38,
     SIDE_DEAD    = 2.5,
     FWD_DIST     = 6,
-    DIVE_CENTER  = false,
+    DIVE_CENTER  = true,   -- mobile: dive even when ball is straight at you
     COOLDOWN     = 1.1,
-    HOLD         = 0.12,
+    HOLD         = 0.25,   -- how long to steer during the dive
     SEARCH_EVERY = 0.5,
 
-    -- character lock
-    AIM_SPEED    = 0.6,    -- 1 = hard lock, lower = smoother turn
-    AIM_LEAD     = 0.06,   -- seconds of velocity lead
-    AIM_RANGE    = 250,    -- only lock when ball is this close
+    AIM_SPEED    = 0.6,
+    AIM_LEAD     = 0.06,
+    AIM_RANGE    = 250,
 
-    CustomDive   = nil,    -- function(dir) end  dir = "Left"|"Right"|"Forward"|"Center"
+    CustomDive   = nil,    -- function(dir) end  (use if you spy a dive remote)
 }
---------------------------------------------------
+----------------------------------------
 
 local VIM
 safe(function() VIM = game:GetService("VirtualInputManager") end)
-if not VIM and not CFG.CustomDive then
-    warn("[zpost-GK] No VirtualInputManager. Set CFG.CustomDive to your dive remote.")
-end
 
-local function press(dir, keys)
-    if CFG.CustomDive then return safe(CFG.CustomDive, dir) end
-    if not VIM then return end
-    for _, k in ipairs(keys) do
-        safe(function() VIM:SendKeyEvent(true, k, false, game) end)
-    end
-    task.delay(CFG.HOLD + math.random() * 0.03, function()
-        for _, k in ipairs(keys) do
-            safe(function() VIM:SendKeyEvent(false, k, false, game) end)
-        end
-    end)
-end
-
--- ball finder (throttled)
+-- ball finder (skips characters, throttled)
 local ball, lastBall, lastSearch = nil, nil, 0
+local function isCharPart(p)
+    local m = p:FindFirstAncestorOfClass("Model")
+    return m and m:FindFirstChildOfClass("Humanoid") ~= nil
+end
 local function findBall()
     if ball and ball.Parent and ball:IsDescendantOf(workspace) then return ball end
     local now = os.clock()
     if now - lastSearch < CFG.SEARCH_EVERY then return nil end
     lastSearch = now
     ball = nil
-    local c = workspace:FindFirstChild(CFG.BALL_NAME, true)
-    if c then
-        ball = c:IsA("BasePart") and c or c:FindFirstChildWhichIsA("BasePart", true)
-    end
-    if not ball then
-        for _, v in ipairs(workspace:GetDescendants()) do
-            if v:IsA("BasePart") and v.Name:lower():find("ball") then ball = v break end
+    for _, v in ipairs(workspace:GetDescendants()) do
+        if v:IsA("BasePart") and not isCharPart(v) then
+            local n = v.Name:lower()
+            if v.Name == CFG.BALL_NAME or n:find("ball") then
+                ball = v
+                if v.Name == CFG.BALL_NAME then break end
+            end
         end
     end
     return ball
@@ -102,10 +85,81 @@ local gkOn, aimOn = false, false
 local lastPos, lastVel, lastT
 local accel = Vector3.zero
 local lastDive = 0
+local diveBtn = nil
 
 local function reset()
     lastPos, lastVel, lastT = nil, nil, nil
     accel = Vector3.zero
+end
+
+local function getHum()
+    local c = lp.Character
+    return c and c:FindFirstChildWhichIsA("Humanoid")
+end
+
+-- steering (camera-relative) held during the dive
+local moveDir, moveUntil = nil, 0
+local MOVE_ID = "zGKMove"
+RunService:BindToRenderStep(MOVE_ID, Enum.RenderPriority.Input.Value + 1, function()
+    if moveDir and os.clock() < moveUntil then
+        local hum = getHum()
+        if hum then hum:Move(moveDir, true) end
+    end
+end)
+cleanup[#cleanup + 1] = function() RunService:UnbindFromRenderStep(MOVE_ID) end
+
+-- trigger the calibrated on-screen dive button
+local function triggerButton(btn)
+    if not (btn and btn.Parent) then return false end
+    local fired = false
+    if getconnections then
+        for _, sigName in ipairs({ "Activated", "MouseButton1Down", "MouseButton1Click" }) do
+            safe(function()
+                for _, c in ipairs(getconnections(btn[sigName])) do
+                    safe(function() c:Fire() end)
+                    fired = true
+                end
+            end)
+        end
+    end
+    if not fired and firesignal then
+        safe(function() firesignal(btn.Activated) fired = true end)
+    end
+    if VIM then -- also simulate a real tap on the button
+        safe(function()
+            local inset = GuiService:GetGuiInset()
+            local p = btn.AbsolutePosition + btn.AbsoluteSize / 2 + inset
+            VIM:SendMouseButtonEvent(p.X, p.Y, 0, true, game, 0)
+            task.delay(0.05, function()
+                safe(function() VIM:SendMouseButtonEvent(p.X, p.Y, 0, false, game, 0) end)
+            end)
+            fired = true
+        end)
+    end
+    return fired
+end
+
+local DIR_VEC = {
+    Left = Vector3.new(-1, 0, 0),
+    Right = Vector3.new(1, 0, 0),
+    Forward = Vector3.new(0, 0, -1),
+    Center = nil,
+}
+local DIR_KEY = { Left = CFG.KEY_LEFT, Right = CFG.KEY_RIGHT, Forward = CFG.KEY_FORWARD }
+
+local function performDive(dir)
+    if CFG.CustomDive then return safe(CFG.CustomDive, dir) end
+    moveDir = DIR_VEC[dir]
+    moveUntil = os.clock() + CFG.HOLD
+    if diveBtn then triggerButton(diveBtn) end
+    if VIM and UIS.KeyboardEnabled then -- PC keys
+        local keys = { CFG.KEY_DIVE }
+        if DIR_KEY[dir] then table.insert(keys, DIR_KEY[dir]) end
+        for _, k in ipairs(keys) do safe(function() VIM:SendKeyEvent(true, k, false, game) end) end
+        task.delay(CFG.HOLD, function()
+            for _, k in ipairs(keys) do safe(function() VIM:SendKeyEvent(false, k, false, game) end) end
+        end)
+    end
 end
 
 local function predict(p, v, a, hrp)
@@ -119,7 +173,6 @@ local function predict(p, v, a, hrp)
     return bestT, bestPos, bestD
 end
 
--- tracking + goalkeeper (Heartbeat)
 local function step()
     if not (gkOn or aimOn) then return end
     local char = lp.Character
@@ -131,13 +184,8 @@ local function step()
 
     local now = os.clock()
     local pos = b.Position
+    if not lastPos then lastPos, lastT = pos, now return end
 
-    if not lastPos then
-        lastPos, lastT = pos, now
-        return
-    end
-
-    -- update velocity only when the ball actually moved (skips replication stalls)
     if (pos - lastPos).Magnitude > 0.001 then
         local dt = now - lastT
         if dt >= 1 / 240 then
@@ -157,9 +205,7 @@ local function step()
         end
     end
 
-    if not gkOn then return end
-    if not lastVel then return end
-
+    if not gkOn or not lastVel then return end
     local v = lastVel
     if v.Magnitude < CFG.MIN_SPEED then return end
     if (pos - hrp.Position).Magnitude > CFG.MAX_RANGE then return end
@@ -167,187 +213,41 @@ local function step()
     if now - lastDive < CFG.COOLDOWN then return end
 
     local t, hit, d = predict(pos, v, accel, hrp)
-    if d > CFG.MAX_REACH then return end
-    if t > CFG.REACT_TIME then return end
+    if d > CFG.MAX_REACH or t > CFG.REACT_TIME then return end
 
-    -- flattened camera basis (movement keys are camera-relative)
     local look = Vector3.new(cam.CFrame.LookVector.X, 0, cam.CFrame.LookVector.Z)
     if look.Magnitude < 0.01 then return end
     look = look.Unit
     local right = look:Cross(Vector3.yAxis)
-
     local off = hit - hrp.Position
-    local side = off:Dot(right)
-    local fwd = off:Dot(look)
+    local side, fwd = off:Dot(right), off:Dot(look)
 
-    local dir, keys
-    if side < -CFG.SIDE_DEAD then
-        dir, keys = "Left", { CFG.KEY_DIVE, CFG.KEY_LEFT }
-    elseif side > CFG.SIDE_DEAD then
-        dir, keys = "Right", { CFG.KEY_DIVE, CFG.KEY_RIGHT }
-    elseif fwd > CFG.FWD_DIST then
-        dir, keys = "Forward", { CFG.KEY_DIVE, CFG.KEY_FORWARD }
-    elseif CFG.DIVE_CENTER then
-        dir, keys = "Center", { CFG.KEY_DIVE }
-    else
-        return
-    end
+    local dir
+    if side < -CFG.SIDE_DEAD then dir = "Left"
+    elseif side > CFG.SIDE_DEAD then dir = "Right"
+    elseif fwd > CFG.FWD_DIST then dir = "Forward"
+    elseif CFG.DIVE_CENTER then dir = "Center"
+    else return end
 
     lastDive = now
-    task.delay(math.random() * 0.02, function() press(dir, keys) end)
+    task.delay(math.random() * 0.02, function() performDive(dir) end)
 end
 
--- character lock: rotate HRP (yaw only) toward the ball
-local function getHum()
-    local char = lp.Character
-    return char and char:FindFirstChildWhichIsA("Humanoid")
-end
-
+-- character lock
 local function setAutoRotate(v)
     local hum = getHum()
     if hum then hum.AutoRotate = v end
 end
-
 local function faceBall(dt)
     if not aimOn then return end
     local char = lp.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     local hum = getHum()
     local b = (ball and ball.Parent) and ball or nil
-    if not (hrp and hum and b) then return end
-    if hum.Health <= 0 then return end
-
+    if not (hrp and hum and b) or hum.Health <= 0 then return end
+    local p = hrp.Position
+    if (b.Position - p).Magnitude > CFG.AIM_RANGE then hum.AutoRotate = true return end
     local target = b.Position
     if lastVel then target = target + lastVel * CFG.AIM_LEAD end
-    local p = hrp.Position
-    if (b.Position - p).Magnitude > CFG.AIM_RANGE then
-        hum.AutoRotate = true
-        return
-    end
-
     local flat = Vector3.new(target.X, p.Y, target.Z)
-    if (flat - p).Magnitude < 0.5 then return end
-
-    hum.AutoRotate = false
-    local goal = CFrame.lookAt(p, flat)
-    local a = 1 - (1 - math.clamp(CFG.AIM_SPEED, 0, 1)) ^ (dt * 60)
-    hrp.CFrame = hrp.CFrame:Lerp(goal, math.clamp(a, 0, 1))
-    hrp.AssemblyAngularVelocity = Vector3.zero
-end
-
-local hb = RunService.Heartbeat:Connect(step)
-cleanup[#cleanup + 1] = function() hb:Disconnect() end
-
-local rs = RunService.RenderStepped:Connect(faceBall)
-cleanup[#cleanup + 1] = function() rs:Disconnect() end
-cleanup[#cleanup + 1] = function() setAutoRotate(true) end
-
--- UI
-local gui = Instance.new("ScreenGui")
-gui.Name = "zGK"
-gui.ResetOnSpawn = false
-gui.DisplayOrder = 999
-gui.IgnoreGuiInset = true
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-if protectgui then safe(protectgui, gui) end
-
-if CFG.UI_PARENT == "gethui" and gethui then
-    safe(function() gui.Parent = gethui() end)
-end
-if not gui.Parent then
-    gui.Parent = lp:WaitForChild("PlayerGui")
-end
-cleanup[#cleanup + 1] = function() gui:Destroy() end
-
-local ON, OFF = Color3.fromRGB(40, 150, 70), Color3.fromRGB(150, 40, 40)
-local DRAG_THRESHOLD = 8 -- px: moving more than this = drag, less = tap
-
-local function isPointer(i)
-    return i.UserInputType == Enum.UserInputType.MouseButton1
-        or i.UserInputType == Enum.UserInputType.Touch
-end
-
-local function makeButton(text, yOffset, onTap)
-    local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(0, 130, 0, 38)
-    btn.Position = UDim2.new(0, 12, 0.40, yOffset)
-    btn.BackgroundColor3 = OFF
-    btn.TextColor3 = Color3.new(1, 1, 1)
-    btn.Font = Enum.Font.GothamBold
-    btn.TextSize = 14
-    btn.Text = text .. ": OFF"
-    btn.AutoButtonColor = false
-    btn.Active = true
-    btn.ZIndex = 10
-    btn.Parent = gui
-
-    local dragging, moved = false, false
-    local startPointer, startPos
-
-    btn.InputBegan:Connect(function(i)
-        if isPointer(i) then
-            dragging, moved = true, false
-            startPointer = Vector2.new(i.Position.X, i.Position.Y)
-            startPos = btn.Position
-        end
-    end)
-
-    local c1 = UIS.InputChanged:Connect(function(i)
-        if not dragging then return end
-        if i.UserInputType == Enum.UserInputType.MouseMovement
-            or i.UserInputType == Enum.UserInputType.Touch then
-            local delta = Vector2.new(i.Position.X, i.Position.Y) - startPointer
-            if delta.Magnitude > DRAG_THRESHOLD then moved = true end
-            if moved then
-                btn.Position = UDim2.new(
-                    startPos.X.Scale, startPos.X.Offset + delta.X,
-                    startPos.Y.Scale, startPos.Y.Offset + delta.Y
-                )
-            end
-        end
-    end)
-
-    local c2 = UIS.InputEnded:Connect(function(i)
-        if dragging and isPointer(i) then
-            dragging = false
-            if not moved then safe(onTap) end
-        end
-    end)
-
-    cleanup[#cleanup + 1] = function() c1:Disconnect() c2:Disconnect() end
-    return btn
-end
-
-local gkBtn, aimBtn
-
-local function setGK(on)
-    gkOn = on
-    if not (gkOn or aimOn) then reset() end
-    if gkBtn then
-        gkBtn.Text = "Auto GK: " .. (on and "ON" or "OFF")
-        gkBtn.BackgroundColor3 = on and ON or OFF
-    end
-    print("[zpost-GK] GK " .. (on and "ON" or "OFF"))
-end
-
-local function setAim(on)
-    aimOn = on
-    if not on then setAutoRotate(true) end
-    if not (gkOn or aimOn) then reset() end
-    if aimBtn then
-        aimBtn.Text = "Lock Ball: " .. (on and "ON" or "OFF")
-        aimBtn.BackgroundColor3 = on and ON or OFF
-    end
-    print("[zpost-GK] LOCK " .. (on and "ON" or "OFF"))
-end
-
-gkBtn = makeButton("Auto GK", 0, function() setGK(not gkOn) end)
-aimBtn = makeButton("Lock Ball", 46, function() setAim(not aimOn) end)
-
--- keyboard toggles (PC)
-local ic = UIS.InputBegan:Connect(function(i, gp)
-    if gp then return end
-    if i.KeyCode == CFG.TOGGLE_GK then setGK(not gkOn)
-    elseif i.KeyCode == CFG.TOGGLE_AIM then setAim(not aimOn) end
-end)
-cleanup[#cleanup + 1] = function() ic:Disconnect() end
+    if (flat - p).Magnitude

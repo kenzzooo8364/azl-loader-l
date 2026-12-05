@@ -24,7 +24,9 @@ genv.__ZGK = cleanupAll
 
 ---------------- CONFIG ----------------
 local CFG = {
-    BALL_NAME    = "Ball",
+    BALL_NAME    = nil,     -- exact ball name if you know it (nil = auto-detect the fastest moving part)
+    BALL_HINT    = "ball",  -- names containing this get a score bonus
+
     KEY_LEFT     = Enum.KeyCode.A,
     KEY_RIGHT    = Enum.KeyCode.D,
     KEY_FORWARD  = Enum.KeyCode.W,
@@ -43,7 +45,6 @@ local CFG = {
     DIVE_CENTER  = true,
     COOLDOWN     = 1.1,
     HOLD         = 0.25,
-    SEARCH_EVERY = 0.5,
 
     AIM_SPEED    = 0.6,
     AIM_LEAD     = 0.06,
@@ -56,41 +57,81 @@ local CFG = {
 local VIM
 safe(function() VIM = game:GetService("VirtualInputManager") end)
 
--- ball finder (skips characters, throttled)
-local ball, lastBall, lastSearch = nil, nil, 0
-local function isCharPart(p)
-    local m = p:FindFirstAncestorOfClass("Model")
-    return m and m:FindFirstChildOfClass("Humanoid") ~= nil
-end
-local function findBall()
-    if ball and ball.Parent and ball:IsDescendantOf(workspace) then return ball end
-    local now = os.clock()
-    if now - lastSearch < CFG.SEARCH_EVERY then return nil end
-    lastSearch = now
-    ball = nil
-    for _, v in ipairs(workspace:GetDescendants()) do
-        if v:IsA("BasePart") and not isCharPart(v) then
-            if v.Name == CFG.BALL_NAME then
-                ball = v
-                break
-            elseif v.Name:lower():find("ball") and not ball then
-                ball = v
-            end
-        end
-    end
-    return ball
-end
-
 -- state
 local gkOn, aimOn = false, false
 local lastPos, lastVel, lastT
 local accel = Vector3.zero
 local lastDive = 0
 local diveBtn = nil
+local ball, lastBall = nil, nil
 
 local function reset()
     lastPos, lastVel, lastT = nil, nil, nil
     accel = Vector3.zero
+end
+
+-- ball auto-detect: fastest moving small part (name hint gives a bonus)
+local function isCharPart(p)
+    local m = p:FindFirstAncestorOfClass("Model")
+    return m ~= nil and m:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+local cand, candRefreshed = {}, 0
+local seen = setmetatable({}, { __mode = "k" })
+
+local function refreshCandidates()
+    cand = {}
+    local hint = CFG.BALL_HINT:lower()
+    for _, v in ipairs(workspace:GetDescendants()) do
+        if v:IsA("BasePart") and not isCharPart(v) then
+            local named = v.Name:lower():find(hint, 1, true) ~= nil
+                or (CFG.BALL_NAME ~= nil and v.Name == CFG.BALL_NAME)
+            if (not v.Anchored and v.Size.Magnitude < 12) or named then
+                cand[#cand + 1] = v
+                if #cand >= 400 then break end
+            end
+        end
+    end
+end
+
+local function pickBall()
+    local now = os.clock()
+    if now - candRefreshed > 3 then
+        candRefreshed = now
+        refreshCandidates()
+    end
+    local hint = CFG.BALL_HINT:lower()
+    local best, bestScore, bestSpeed = nil, 0, 0
+    for i = #cand, 1, -1 do
+        local p = cand[i]
+        if not p.Parent then
+            table.remove(cand, i)
+        else
+            local pos = p.Position
+            local rec = seen[p]
+            if not rec then
+                rec = { pos = pos, t = now, sp = 0 }
+                seen[p] = rec
+            elseif now - rec.t > 0.05 then
+                rec.sp = (pos - rec.pos).Magnitude / (now - rec.t)
+                rec.pos, rec.t = pos, now
+            end
+            local s = math.max(rec.sp, p.AssemblyLinearVelocity.Magnitude)
+            if s < CFG.MAX_SPEED then
+                local score = s
+                if p.Name:lower():find(hint, 1, true) then score = score * 3 + 1 end
+                if CFG.BALL_NAME ~= nil and p.Name == CFG.BALL_NAME then score = score * 10 + 1 end
+                if score > bestScore then best, bestScore, bestSpeed = p, score, s end
+            end
+        end
+    end
+    if best and (bestSpeed >= CFG.MIN_SPEED or not (ball and ball.Parent)) then
+        if best ~= ball then
+            ball = best
+            reset()
+        end
+    end
+    if ball and not ball.Parent then ball = nil end
 end
 
 local function getHum()
@@ -182,7 +223,7 @@ local function step()
     local char = lp.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     local cam = workspace.CurrentCamera
-    local b = findBall()
+    local b = (ball and ball.Parent) and ball or nil
     if not (hrp and cam and b) then reset() return end
     if b ~= lastBall then lastBall = b reset() end
 
@@ -380,22 +421,29 @@ local capture = UIS.InputBegan:Connect(function(i)
     if not (calibrating and isPointer(i)) then return end
     local objs = lp.PlayerGui:GetGuiObjectsAtPosition(i.Position.X, i.Position.Y)
     local pick
+    local names = {}
     for _, o in ipairs(objs) do
         if not o:IsDescendantOf(gui) then
-            local cur = o
-            while cur and cur ~= lp.PlayerGui do
-                if cur:IsA("GuiButton") then
-                    pick = cur
-                    break
+            names[#names + 1] = o.Name .. "(" .. o.ClassName .. ")"
+            if not pick then
+                local cur = o
+                while cur and cur ~= lp.PlayerGui do
+                    if cur:IsA("GuiButton") then
+                        pick = cur
+                        break
+                    end
+                    cur = cur.Parent
                 end
-                cur = cur.Parent
             end
-            if pick then break end
         end
     end
+    print("[zpost-GK] tapped objects: " .. table.concat(names, " | "))
     if pick then
         diveBtn = pick
         print("[zpost-GK] dive button set: " .. pick:GetFullName())
+        if pick.Name:lower():find("dash") then
+            warn("[zpost-GK] that is a DASH button, not dive. Tap Set Dive Btn again and pick the keeper dive button")
+        end
         setCalibrating(false)
     end
 end)
@@ -403,7 +451,7 @@ cleanup[#cleanup + 1] = function() capture:Disconnect() end
 
 -- status label
 local status = Instance.new("TextLabel")
-status.Size = UDim2.new(0, 260, 0, 36)
+status.Size = UDim2.new(0, 260, 0, 48)
 status.Position = UDim2.new(0, 12, 0.40, 138)
 status.BackgroundTransparency = 0.4
 status.BackgroundColor3 = Color3.new(0, 0, 0)
@@ -414,15 +462,35 @@ status.TextWrapped = true
 status.ZIndex = 10
 status.Parent = gui
 
-local acc = 0
+local function autoFindDiveBtn()
+    if diveBtn then return end
+    for _, o in ipairs(lp.PlayerGui:GetDescendants()) do
+        if o:IsA("GuiButton") and not o:IsDescendantOf(gui) then
+            local n = o.Name:lower()
+            if n:find("dive", 1, true) or n:find("keeper", 1, true) then
+                diveBtn = o
+                print("[zpost-GK] auto-found dive button: " .. o:GetFullName())
+                setCalibrating(false)
+                return
+            end
+        end
+    end
+end
+
+local acc, acc2 = 0, 0
 local sr = RunService.Heartbeat:Connect(function(dt)
     acc = acc + dt
-    if acc < 0.2 then return end
+    if acc < 0.1 then return end
     acc = 0
-    findBall()
+    safe(pickBall)
+    acc2 = acc2 + 1
+    if acc2 >= 30 then
+        acc2 = 0
+        safe(autoFindDiveBtn)
+    end
     local spd = lastVel and math.floor(lastVel.Magnitude) or 0
-    status.Text = string.format("ball: %s | speed: %d\ndive btn: %s",
-        ball and ball.Name or "none", spd, diveBtn and diveBtn.Name or "NOT SET")
+    status.Text = string.format("ball: %s | speed: %d | tracking: %d\ndive btn: %s",
+        ball and ball.Name or "none", spd, #cand, diveBtn and diveBtn.Name or "NOT SET")
 end)
 cleanup[#cleanup + 1] = function() sr:Disconnect() end
 
